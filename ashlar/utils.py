@@ -490,6 +490,18 @@ def calculate_mosaic_position(position, img_shape, mosaic_shape):
     }
 
 
+def limit_dip_threads(n=1):
+    """Cap DIPlib's OpenMP threads for the *calling* thread.
+
+    DIPlib's thread count is thread-local, so calling this on the main thread
+    does not reach ThreadPoolExecutor workers; use it as the pool initializer.
+    Left at its default, every worker's subpixel_shift fans out to all cores,
+    oversubscribing the machine by the number of workers. No-op without diplib.
+    """
+    if _dip is not None:
+        _dip.SetNumberOfThreads(n)
+
+
 def subpixel_shift(img, translation):
     """Sub-pixel translate ``img`` by ``translation`` = (row, col), cubic.
 

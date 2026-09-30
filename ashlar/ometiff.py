@@ -70,4 +70,6 @@ class OmeTiffReader(reg.BioformatsReader):
             n_pages_per_series = len(series_obj.pages) // num_images
             page_idx = actual_series * n_pages_per_series + c
 
-        return series_obj.pages[page_idx].asarray()
+        # Decode single-threaded: tifffile defaults to half the cores per read,
+        # which multiplies with the parallel channel threads in PyramidWriter.
+        return series_obj.pages[page_idx].asarray(maxworkers=1)

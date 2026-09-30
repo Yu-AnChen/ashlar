@@ -1709,9 +1709,20 @@ class PyramidWriter:
         n_jobs = min(len(tasks), cpu_count, self.n_jobs)
         verboses = np.full(len(tasks), fill_value=False)
         verboses[::n_jobs] = True
-        print(f"Generating mosaics in parallel ({n_jobs} threads)", flush=True)
+        # Split the cores among the channel threads for DIPlib's (OpenMP)
+        # subpixel_shift. Its default of all cores *per thread* oversubscribes
+        # the machine n_jobs-fold, while a flat 1 idles cores with few channels.
+        dip_threads = max(1, cpu_count // n_jobs)
+        print(
+            f"Generating mosaics in parallel ({n_jobs} threads,"
+            f" {dip_threads} DIPlib threads each)", flush=True
+        )
 
-        with ThreadPoolExecutor(max_workers=n_jobs) as executor:
+        with ThreadPoolExecutor(
+            max_workers=n_jobs,
+            initializer=utils.limit_dip_threads,
+            initargs=(dip_threads,),
+        ) as executor:
             futures = [
                 executor.submit(
                     m_func,
