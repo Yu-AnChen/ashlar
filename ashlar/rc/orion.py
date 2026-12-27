@@ -39,6 +39,7 @@ def run_orion(
     flip_mosaic_x: bool = False,
     flip_mosaic_y: bool = False,
     temp_dir: str | pathlib.Path | None = None,
+    assembly_memory_mb: int | None = None,
 ):
 
     start = int(time.perf_counter())
@@ -136,6 +137,7 @@ def run_orion(
         n_jobs=n_jobs,
         verbose=True,
         temp_dir=temp_dir,
+        assembly_memory_mb=assembly_memory_mb,
     )
     writer.run()
 
@@ -322,11 +324,20 @@ def main(argv=sys.argv):
         help="Flip output image top-to-bottom",
     )
     parser.add_argument(
+        "--assembly-memory-mb",
+        type=int,
+        help=(
+            "Target MiB for output bands, weights and pyramid staging, shared"
+            " across jobs. Automatic by default. Excludes input tiles, codecs"
+            " and JVM memory. At least one output tile must fit in memory."
+        ),
+    )
+    parser.add_argument(
         "--temp-dir",
         type=pathlib.Path,
         default=None,
         help=(
-            "Parent directory for the intermediate zarr written during assembly."
+            "Parent directory for reduced pyramid levels that do not fit in RAM."
             " Defaults to $ASHLAR_TMPDIR, else the output file's directory. Point"
             " at fast local scratch (e.g. an SSD) when the output is on slow or"
             " cloud-synced storage."
@@ -344,6 +355,10 @@ def main(argv=sys.argv):
     parser.add_argument("--plates", default=False, action="store_true", help=argparse.SUPPRESS)
 
     args = parser.parse_args(argv[1:])
+    if args.assembly_memory_mb is not None and args.assembly_memory_mb <= 0:
+        parser.error("--assembly-memory-mb must be positive")
+    if args.n_jobs <= 0:
+        parser.error("--n-jobs must be positive")
 
     unsupported = []
     if args.filename_format is not None:
@@ -388,6 +403,7 @@ def main(argv=sys.argv):
         flip_mosaic_x=args.flip_mosaic_x,
         flip_mosaic_y=args.flip_mosaic_y,
         temp_dir=args.temp_dir,
+        assembly_memory_mb=args.assembly_memory_mb,
     )
 
 

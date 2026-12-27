@@ -214,6 +214,7 @@ def assemble(
     dfp_path: str | pathlib.Path | None = None,
     temp_dir: str | pathlib.Path | None = None,
     is_cli: bool = True,
+    assembly_memory_mb: int | None = None,
 ):
     path = pathlib.Path(path).absolute()
     aligner = _load_ashlar_pkl(path)
@@ -227,7 +228,7 @@ def assemble(
     )
     writer = reg.PyramidWriter(
         [mosaic], output_path, parallel_assemble=True, verbose=True,
-        temp_dir=temp_dir,
+        temp_dir=temp_dir, assembly_memory_mb=assembly_memory_mb,
     )
     writer.run()
 

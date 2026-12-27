@@ -20,6 +20,58 @@ conda activate rcashlar
 python -m pip install "ashlar @ git+https://github.com/yu-anchen/rc-ashlar@afr-2025.5.1"
 ```
 
+## Streaming Orion OME-TIFF assembly
+
+`rcashlar-orion` streams each cycle into one channel-ordered, lossless,
+tiled OME-BigTIFF. It retains the original registration, channel selection,
+illumination correction, mask and flip settings. No new arguments are required.
+
+```bash
+rcashlar-orion slide.pysed.ome.tif --output slide.ome.tif \
+    --n-jobs 4 --temp-dir /local/fast-scratch
+```
+
+- `--n-jobs` limits concurrent assembly workers. The writer also considers
+  CPU availability, channel count and the space for complete tile rows.
+- `--assembly-memory-mb 512` sets a **per-process target in MiB** shared by
+  workers for output regions, blend weights, cached boundary fields and
+  reduced levels. Without it, the writer uses up to 1 GiB, reduced to a
+  quarter of available RAM when Linux host or container limits are detected.
+  The Python API uses `PyramidWriter(..., assembly_memory_mb=512)`.
+- This target excludes Python/JVM overhead, registration, tissue masks,
+  field processing and codec buffers. A region needs at least one output
+  tile and its float32 weights (6 MiB for a 1024 × 1024 uint16 tile). Very
+  small budgets may reduce parallelism or require rereading boundary fields.
+- `--temp-dir` takes precedence over `ASHLAR_TMPDIR` and then the output
+  directory. Mount this directory in the container if using Docker. Prefer
+  fast local storage. The final file is staged next to the destination and
+  replaces it only after the TIFF writer closes successfully.
+
+Small mosaics share dense blend weights. Large ones use horizontal bands,
+or sections of a tile row if needed. The normal 2× pyramid is reduced
+directly from finished tiles. Reduced levels use RAM if they fit within
+a quarter of the target. Otherwise, allow room on scratch for two consecutive
+uncompressed reduced levels, about 31.25% of the uncompressed base volume
+for a large slide. A 50,000 × 50,000 × 20 uint16 slide may need about
+29.1 GiB of scratch, in addition to the final output. Custom reduction
+factors that do not divide the tile size and custom strip layouts use the
+previous TIFF readback path.
+
+### Checking performance on Athena
+
+Run one slide at a time, keeping inputs and registration options fixed. Test
+automatic memory selection first, then repeat with `--assembly-memory-mb 512`
+and `--assembly-memory-mb 2048` if the task has RAM to spare. Use distinct
+output directories. Compare the logged mosaic time, peak RSS from
+`/usr/bin/time -v`, free space on scratch during each run and all decoded
+pyramid levels. The reduced temporary files can be anonymous, so a directory
+listing may undercount space. Use the same mount and worker count in each run.
+
+For a repeatable local comparison with the previous revision, see
+[the synthetic benchmark](../../benchmarks/streaming.py). Run regression tests
+from the repository root with `python -m pytest -q tests` in an ASHLAR
+environment with the Bio-Formats JAR installed.
+
 ## Workflow
 
 1. 1-target-folder mode

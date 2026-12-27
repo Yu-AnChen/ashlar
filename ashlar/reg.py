@@ -1,8 +1,9 @@
 import sys
+import inspect
 import os
 import math
-import shutil
 import tempfile
+from contextlib import closing, nullcontext
 import threading
 import warnings
 import xml.etree.ElementTree
@@ -25,6 +26,8 @@ import matplotlib.patheffects as mpatheffects
 import zarr
 from . import utils
 from . import thumbnail
+from .pyramid import PyramidSpool
+from .streaming import memory_budget, stream_mosaic
 from . import transform
 from . import __version__ as _version
 
@@ -1431,24 +1434,40 @@ class Mosaic(object):
             self._feather_map = utils.feather_weight(tuple(self.aligner.metadata.size))
         return self._feather_map
 
+    def _placements(self, do_mask):
+        """Classify masks and plan tile geometry once, in original field order."""
+        for si, position in enumerate(self.aligner.positions):
+            plan = self._plan(position)
+            if plan is None:
+                continue
+            mixed = False
+            if do_mask:
+                mask = np.asarray(self._tile_mask(si, True))
+                if not mask.any():
+                    continue
+                mixed = not np.all(mask == 1)
+            yield (si, *plan, mixed, np.s_[:, :])
+
+    def _blend_weights(self, reduced, placements):
+        """Accumulate the geometric weight sum or maximum for one region."""
+        weight = self._feather() * self._validity()
+        for si, dst, src, t, mixed, crop in placements:
+            w = weight
+            if mixed:
+                w = w * np.asarray(self._tile_mask(si, True))
+            w = w[src][int(t[0] != 0):, int(t[1] != 0):][crop]
+            if self.blend == "winner":
+                reduced[dst] = np.maximum(np.asarray(reduced[dst]), w)
+            else:
+                reduced[dst] = np.asarray(reduced[dst]) + w
+        return reduced
+
     def build_blend(self, do_mask=False):
-        """Geometry-only weight reduction over all tiles, shared across channels.
-
-        ``_reduced`` is wsum=Σ f·v (average) or wmax=max f·v (winner) -- f the
-        feather, v the validity (× tissue mask when do_mask). Computed once per
-        mosaic (no pixel reads) and reused by every channel.
-
-        Accumulates straight into an in-RAM zstd-compressed, chunked zarr so the
-        dense mosaic-sized float32 weight map (~GBs) is never materialized; it is
-        a smooth field (~80% single-coverage) that compresses ~6x. Reads in
-        assemble_channel are tile-sized.
-        """
-        if self._reduced is not None:
+        """Shared, compressed weights for standalone whole-channel assembly."""
+        if self._reduced is not None and getattr(self, "_blend_mask", None) == do_mask:
             return
         from numcodecs import Blosc
 
-        f = self._feather()
-        v = self._validity()
         chunks = tuple(int(min(1024, s)) for s in self.shape)
         reduced = zarr.zeros(
             self.shape,
@@ -1457,91 +1476,70 @@ class Mosaic(object):
             compressor=Blosc(cname="zstd", clevel=5, shuffle=Blosc.SHUFFLE),
             store=zarr.storage.MemoryStore(),
         )
-        for si, position in enumerate(self.aligner.positions):
-            plan = self._plan(position)
-            if plan is None:
-                continue
-            msl, isl, t = plan
-            w = f * v
-            tm = self._tile_mask(si, do_mask)
-            if tm is not None:
-                w = w * tm
-            w = w[isl]
-            if t[0] != 0:
-                w = w[1:]
-            if t[1] != 0:
-                w = w[:, 1:]
-            if self.blend == "winner":
-                reduced[msl] = np.maximum(np.asarray(reduced[msl]), w)
+        self._reduced = self._blend_weights(reduced, self._placements(do_mask))
+        self._blend_mask = do_mask
+
+    def _read_field(self, channel, si, src, t):
+        img = self.aligner.reader.read(c=channel, series=si)
+        img = self.correct_illumination(img, channel)[src]
+        if np.any(t):
+            img = utils.subpixel_shift(img, t)
+            img = img[int(t[0] != 0):, int(t[1] != 0):]
+        if np.issubdtype(img.dtype, np.floating):
+            np.clip(img, 0, 1, img)
+        return utils.dtype_convert(img, self.dtype)
+
+    def _render(self, channel, out, placements, reduced, verbose=False, read=None):
+        """Merge fields in order. Crop *after* the subpixel shift so that
+        splitting a field at band boundaries cannot alter interpolation."""
+        read = read or self._read_field
+        winner = self.blend == "winner"
+        limit = np.iinfo(self.dtype).max if np.issubdtype(self.dtype, np.unsignedinteger) else None
+        feather = self._feather()
+        if winner:
+            feather = feather * self._validity()
+        for si, dst, src, t, mixed, crop in placements:
+            if verbose:
+                sys.stdout.write(
+                    f"\r        merging tile {si + 1}/{len(self.aligner.positions)}"
+                )
+                sys.stdout.flush()
+            score = feather
+            if mixed:
+                score = score * np.asarray(self._tile_mask(si, True))
+            img = read(channel, si, src, t)[crop]
+            score = score[src][int(t[0] != 0):, int(t[1] != 0):][crop]
+            red = np.asarray(reduced[dst])
+            target = np.asarray(out[dst])
+            if winner:
+                win = score >= red - 1e-6
+                target[win] = img[win]
             else:
-                reduced[msl] = np.asarray(reduced[msl]) + w
-        self._reduced = reduced
+                # Preserve the original per-field rounding. Add in float32
+                # (exact for the sum of two uint16s), then saturate: two
+                # rounded halves of 65535 must not wrap from 65536 to zero.
+                contribution = np.round(score / np.maximum(red, 1e-9) * img)
+                contribution += target
+                if limit is not None:
+                    np.minimum(contribution, limit, out=contribution)
+                target = contribution.astype(self.dtype)
+            out[dst] = target
 
     def assemble_channel(self, channel, out=None, verbose=None, do_mask=False):
         if verbose is None:
             verbose = self.verbose
-        num_tiles = len(self.aligner.positions)
         if out is None:
             out = np.zeros(self.shape, self.dtype)
         elif out.shape != self.shape:
             raise ValueError(
                 f"out array shape {out.shape} does not match Mosaic shape {self.shape}"
             )
-        # Geometric weighted-accumulation blend. The shared weight reduction
-        # (_reduced) is geometry-only; per channel we splat each tile's
-        # feather-weighted (premultiplied) contribution and normalize by it.
         self.build_blend(do_mask)
-        winner = self.blend == "winner"
-        f = self._feather()
-        # validity is only needed per-channel for the winner score; for average
-        # it enters solely via the precomputed wsum in build_blend.
-        v = self._validity() if winner else None
-        for si, position in enumerate(self.aligner.positions):
-            if verbose:
-                sys.stdout.write(f"\r        merging tile {si + 1}/{num_tiles}")
-                sys.stdout.flush()
-            plan = self._plan(position)
-            if plan is None:
-                continue
-            msl, isl, t = plan
-            tm = self._tile_mask(si, do_mask)
-            if tm is not None and not np.any(tm):
-                continue
-            # average -> numerator = feather(× tissue); winner -> score = feather·validity(× tissue)
-            score = (f * v) if winner else f
-            if tm is not None:
-                score = score * tm
-            img = self.aligner.reader.read(c=channel, series=si)
-            img = self.correct_illumination(img, channel)
-            img = img[isl]
-            score = score[isl]
-            if not np.all(t == 0):
-                img = utils.subpixel_shift(img, t)
-                if t[0] != 0:
-                    img = img[1:]
-                    score = score[1:]
-                if t[1] != 0:
-                    img = img[:, 1:]
-                    score = score[:, 1:]
-            if np.issubdtype(img.dtype, np.floating):
-                np.clip(img, 0, 1, img)
-            img = utils.dtype_convert(img, self.dtype)
-            red = np.asarray(self._reduced[msl])
-            dst = np.asarray(out[msl])
-            if winner:
-                win = score >= red - 1e-6
-                dst[win] = img[win]
-            else:
-                dst = dst + np.round(score / np.maximum(red, 1e-9) * img).astype(
-                    self.dtype
-                )
-            out[msl] = dst
+        self._render(channel, out, self._placements(do_mask), self._reduced, verbose)
         # Memory-conserving axis flips, done one row-block at a time. `out` may
-        # be a zarr array (parallel assemble writes to a temp zarr): operating
-        # per chunk-band rather than per row avoids reading-modifying-writing
-        # each compressed chunk ~chunk_height times (~1000x faster on real
-        # mosaics), and reversing in NumPy sidesteps zarr's lack of negative-step
-        # slicing. NumPy returns views, so copy blocks to avoid aliasing.
+        # be a caller-supplied zarr array. Processing one chunk band avoids
+        # rewriting a chunk for every row. Reverse NumPy copies since Zarr
+        # does not support negative steps.
         n = len(out)
         chunks = getattr(out, "chunks", None)
         block = chunks[0] if chunks else 4096
@@ -1595,10 +1593,15 @@ class PyramidWriter:
         n_jobs=None,
         verbose=False,
         temp_dir=None,
+        assembly_memory_mb=None,
     ):
         if any(m.shape != mosaics[0].shape for m in mosaics[1:]):
             raise ValueError("mosaics must all have the same shape")
-        if tile_size % 16 != 0:
+        if assembly_memory_mb is not None and assembly_memory_mb <= 0:
+            raise ValueError("assembly_memory_mb must be positive")
+        if n_jobs is not None and n_jobs <= 0:
+            raise ValueError("n_jobs must be positive")
+        if tile_size <= 0 or tile_size % 16 != 0:
             raise ValueError("tile_size must be a multiple of 16")
         self.mosaics = mosaics
         self.path = path
@@ -1609,9 +1612,7 @@ class PyramidWriter:
         self.do_mask_tissue = do_mask_tissue
         self.n_jobs = n_jobs
         self.verbose = verbose
-        # Parent dir for the scratch zarr written during parallel assembly.
-        # Precedence (resolved in assemble_all): this arg, then $ASHLAR_TMPDIR,
-        # then the output file's parent dir.
+        self.assembly_memory_mb = assembly_memory_mb
         self.temp_dir = temp_dir
 
     @property
@@ -1651,119 +1652,43 @@ class PyramidWriter:
         "Tile shape of all levels."
         level_shapes = np.array(self.level_shapes)
         # The last level where we want to use the standard square tile size.
-        tip_level = np.argmax(np.all(level_shapes < self.tile_size, axis=1))
+        # argmax(all False) is zero when the last level is exactly
+        # tile_size. That used to turn every lower level into one huge strip.
+        small = np.flatnonzero(np.all(level_shapes < self.tile_size, axis=1))
+        tip_level = small[0] if small.size else len(level_shapes) - 1
         tile_shapes = [
             (self.tile_size, self.tile_size) if i <= tip_level else None
             for i in range(len(level_shapes))
         ]
         return tile_shapes
 
-    def assemble_all(self):
-        from concurrent.futures import ThreadPoolExecutor
-
-        # Scratch zarr parent: explicit temp_dir, else $ASHLAR_TMPDIR, else the
-        # output's parent dir (keeps the historical default and guarantees space
-        # on the same volume as the multi-GB output).
-        parent = pathlib.Path(
-            self.temp_dir
-            or os.environ.get("ASHLAR_TMPDIR")
-            or pathlib.Path(self.path).parent
-        )
-        parent.mkdir(parents=True, exist_ok=True)
-        utils.warn_if_slow_dir(parent)
-        # Unique scratch dir so concurrent runs writing the same output don't
-        # collide; removed in run()'s finally block.
-        self._zarr_tmpdir = pathlib.Path(tempfile.mkdtemp(
-            prefix=f"{pathlib.Path(self.path).stem}-", suffix=".zarr", dir=parent
-        ))
-
-        tasks = []
-        # One zarr array per (cycle, channel), created with the version-stable
-        # top-level zarr.open_array (avoids zarr-v2-only Group.create_groups /
-        # Group.zeros). Keep handles in a nested dict for base_tiles().
-        self._zarr_arrays = {}
-        dtype = self.ref_mosaic.aligner.metadata.pixel_dtype
+    def base_tiles(self, memory=None):
+        if memory is None:
+            memory = self._memory_bytes()
+        workers = (self.n_jobs or utils.cpu_count()) if self.parallel_assemble else 1
         for mi, mosaic in enumerate(self.mosaics):
+            if self.verbose:
+                print(f"Cycle {mi}:", flush=True)
             if self.do_mask_tissue:
                 mosaic.make_tissue_mask(qc_dir=pathlib.Path(self.path).parent)
             if isinstance(mosaic.aligner.reader, CachingReader):
                 mosaic.aligner.reader._cache = {}
                 mosaic.aligner.reader.channel = -1
-            self._zarr_arrays[mi] = {}
-            # Build the shared, geometry-only blend weights once per mosaic so the
-            # parallel per-channel splats below just reuse them (no reads here).
-            mosaic.build_blend(self.do_mask_tissue)
-            for channel in mosaic.channels:
-                arr = zarr.open_array(
-                    str(self._zarr_tmpdir / str(mi) / str(channel)),
-                    mode="w",
-                    shape=self.base_shape,
-                    dtype=dtype,
-                    chunks=self.tile_shapes[0],
-                )
-                self._zarr_arrays[mi][channel] = arr
-                tasks.append((mosaic.assemble_channel, channel, arr))
-        cpu_count = utils.cpu_count()
-        if self.n_jobs is None:
-            self.n_jobs = cpu_count
-        n_jobs = min(len(tasks), cpu_count, self.n_jobs)
-        verboses = np.full(len(tasks), fill_value=False)
-        verboses[::n_jobs] = True
-        # Split the cores among the channel threads for DIPlib's (OpenMP)
-        # subpixel_shift. Its default of all cores *per thread* oversubscribes
-        # the machine n_jobs-fold, while a flat 1 idles cores with few channels.
-        dip_threads = max(1, cpu_count // n_jobs)
-        print(
-            f"Generating mosaics in parallel ({n_jobs} threads,"
-            f" {dip_threads} DIPlib threads each)", flush=True
-        )
+            yield from stream_mosaic(
+                mosaic, self.tile_size, workers, memory, self.do_mask_tissue, self.verbose
+            )
 
-        with ThreadPoolExecutor(
-            max_workers=n_jobs,
-            initializer=utils.limit_dip_threads,
-            initargs=(dip_threads,),
-        ) as executor:
-            futures = [
-                executor.submit(
-                    m_func,
-                    channel,
-                    out=out_zarr,
-                    verbose=v,
-                    do_mask=self.do_mask_tissue,
-                )
-                for (m_func, channel, out_zarr), v in zip(tasks, verboses)
-            ]
-            _ = [ff.result() for ff in futures]
+    def _memory_bytes(self):
+        if self.assembly_memory_mb is None:
+            return memory_budget()
+        return int(self.assembly_memory_mb * 1024**2)
 
-    def base_tiles(self):
-        h, w = self.base_shape
-        th, tw = self.tile_shapes[0]
-        for mi, mosaic in enumerate(self.mosaics):
-            if self.verbose:
-                print(f"Cycle {mi}:", flush=True)
-            for channel in mosaic.channels:
-                if self.verbose:
-                    print(f"    Channel {channel}:", flush=True)
-                if self.parallel_assemble:
-                    img = self._zarr_arrays[mi][channel]
-                    if self.verbose:
-                        print("        Reading from zarr", flush=True)
-                else:
-                    img = mosaic.assemble_channel(channel)
-                for y in range(0, h, th):
-                    for x in range(0, w, tw):
-                        # Returning a copy makes the array contiguous, avoiding
-                        # a severely unoptimized code path in ndarray.tofile.
-                        yield img[y:y+th, x:x+tw].copy()
-                # Allow img to be freed immediately to avoid keeping it in
-                # memory while the next loop iteration calls assemble_channel.
-                img = None
-
-    def subres_tiles(self, level):
+    def subres_tiles(self, level, path=None):
+        """Compatibility path for non-aligned scales and custom strip layouts."""
         assert level >= 1
         num_channels, h, w = self.level_full_shapes[level]
         tshape = self.tile_shapes[level] or (h, w)
-        with tifffile.TiffFile(self.path) as tiff:
+        with tifffile.TiffFile(path or self.path) as tiff:
             zimg = _open_zarr_readonly(
                 tiff.aszarr(series=0, level=level-1, squeeze=False)
             )
@@ -1783,6 +1708,8 @@ class PyramidWriter:
 
     def run(self):
         dtype = self.ref_mosaic.aligner.metadata.pixel_dtype
+        if any(m.dtype != dtype for m in self.mosaics):
+            raise ValueError("pyramid mosaics must have the same pixel dtype")
         pixel_size = self.ref_mosaic.aligner.metadata.pixel_size
         resolution_cm = 10000 / pixel_size
         software = f"Ashlar v{_version}"
@@ -1793,50 +1720,61 @@ class PyramidWriter:
                 "PhysicalSizeY": pixel_size, "PhysicalSizeYUnit": "\u00b5m"
             },
         }
-        try:
-            if self.parallel_assemble and (not hasattr(self, '_zarr_arrays')):
-                self.assemble_all()
-            with tifffile.TiffWriter(self.path, ome=True, bigtiff=True) as tiff:
-                tiff.write(
-                    data=self.base_tiles(),
-                    metadata=metadata,
-                    software=software.encode("utf-8"),
-                    shape=self.level_full_shapes[0],
-                    subifds=int(self.num_levels - 1),
-                    dtype=dtype,
-                    tile=self.tile_shapes[0],
-                    resolution=(resolution_cm, resolution_cm),
-                    resolutionunit="CENTIMETER",
-                    # FIXME Propagate this from input files (especially RGB).
-                    photometric="minisblack",
-                    compression="adobe_deflate",
-                    predictor=True,
+        output = pathlib.Path(self.path)
+        parent = pathlib.Path(self.temp_dir or os.environ.get("ASHLAR_TMPDIR") or output.parent)
+        budget = self._memory_bytes()
+        spool = None
+        if self.num_levels > 1 and self.tile_size % self.scale == 0 and all(self.tile_shapes):
+            spool = PyramidSpool(
+                self.level_shapes, self.tile_size, dtype, self.scale, parent,
+                budget // 4, self.num_channels,
+            )
+            if spool.in_memory:
+                budget -= budget // 4
+            else:
+                parent.mkdir(parents=True, exist_ok=True)
+                utils.warn_if_slow_dir(parent)
+
+        # Never expose a truncated slide or replace an existing result if a
+        # worker fails. Keep the same basename for embedded OME metadata.
+        output.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
+            path = pathlib.Path(tmp) / output.name
+            with (spool or nullcontext()), tifffile.TiffWriter(
+                path, ome=True, bigtiff=True
+            ) as tiff:
+                options = dict(
+                    dtype=dtype, photometric="minisblack", compression="adobe_deflate",
+                    predictor=True, maxworkers=min(4, utils.cpu_count()),
                 )
-                if self.verbose:
-                    print("Generating pyramid", flush=True)
-                for level, (shape, tile_shape) in enumerate(
-                    zip(self.level_full_shapes[1:], self.tile_shapes[1:]), 1
-                ):
-                    if self.verbose:
-                        print(f"    Level {level} ({shape[2]} x {shape[1]})", flush=True)
+                # Older tifffile versions lack buffersize. Keep those serial
+                # rather than retaining an unbounded queue of uncompressed tiles.
+                if "buffersize" in inspect.signature(tiff.write).parameters:
+                    options["buffersize"] = min(budget // 8, 16 * 1024**2)
+                else:
+                    options["maxworkers"] = 1
+                with closing(self.base_tiles(budget)) as tiles:
                     tiff.write(
-                        data=self.subres_tiles(level),
-                        shape=shape,
-                        subfiletype=1,
-                        dtype=dtype,
-                        tile=tile_shape,
-                        compression="adobe_deflate",
-                        predictor=True,
+                        data=spool.capture(tiles) if spool else tiles,
+                        metadata=metadata,
+                        software=software.encode("utf-8"),
+                        shape=self.level_full_shapes[0],
+                        subifds=int(self.num_levels - 1),
+                        tile=self.tile_shapes[0],
+                        resolution=(resolution_cm, resolution_cm),
+                        resolutionunit="CENTIMETER",
+                        **options,
                     )
+                for level in range(1, self.num_levels):
                     if self.verbose:
-                        print(flush=True)
-        finally:
-            # Always remove the scratch zarr, even on error/interrupt. rmtree is
-            # version-agnostic (avoids zarr-v2-only store.rmdir()).
-            tmpdir = getattr(self, "_zarr_tmpdir", None)
-            if tmpdir is not None:
-                shutil.rmtree(tmpdir, ignore_errors=True)
-                self._zarr_tmpdir = None
+                        print(f"Writing pyramid level {level}", flush=True)
+                    tiles = spool.tiles(level) if spool else self.subres_tiles(level, path)
+                    with closing(tiles):
+                        tiff.write(
+                            data=tiles, shape=self.level_full_shapes[level],
+                            subfiletype=1, tile=self.tile_shapes[level], **options,
+                        )
+            os.replace(path, output)
 
 
 class TiffListWriter:
