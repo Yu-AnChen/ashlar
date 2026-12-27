@@ -1,8 +1,8 @@
 import numpy as np
-import scipy.spatial
 import skimage.transform
 
 from .. import reg, thumbnail, utils
+from ..spatial import nearest_indices
 from . import preproc_reader, rotation_utils
 
 
@@ -21,9 +21,9 @@ def correct_position(layer_aligner, angle):
 
 def set_pairs(layer_aligner):
     reference_positions = layer_aligner.reference_aligner.metadata.positions
-    dist = scipy.spatial.distance.cdist(reference_positions,
-                                        layer_aligner.corrected_nominal_positions)
-    layer_aligner.reference_idx = np.argmin(dist, 0)
+    layer_aligner.reference_idx = nearest_indices(
+        reference_positions, layer_aligner.corrected_nominal_positions
+    )
     layer_aligner.reference_positions = reference_positions[layer_aligner.reference_idx]
     layer_aligner.reference_aligner_positions = layer_aligner.reference_aligner.positions[layer_aligner.reference_idx]
 

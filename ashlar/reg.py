@@ -7,9 +7,9 @@ import threading
 import warnings
 import xml.etree.ElementTree
 import pathlib
+from collections import OrderedDict
 import jnius_config
 import numpy as np
-import scipy.spatial.distance
 import scipy.fft
 import skimage.util
 import skimage.util.dtype
@@ -26,6 +26,7 @@ import zarr
 from . import utils
 from . import thumbnail
 from . import transform
+from .spatial import neighbor_edges, nearest_indices
 from . import __version__ as _version
 
 
@@ -566,32 +567,111 @@ class IlluminationReader(Reader):
         return utils.dtype_convert(img, self.metadata.pixel_dtype)
 
 
-class CachingReader(Reader):
-    """Wraps a reader to provide tile image caching."""
+DEFAULT_REGISTRATION_CACHE_MB = 2048
 
-    def __init__(self, reader, channel):
+
+class CachingReader(Reader):
+    """Byte-bounded LRU of decoded reference-channel fields.
+
+    A local directory enables an optional second tier for evicted tiles.
+    Only live registration data belong here. Pickles never store pixels,
+    open files, locks or paths to local scratch.
+    """
+
+    def __init__(self, reader, channel, registration_cache_mb=DEFAULT_REGISTRATION_CACHE_MB,
+                 registration_cache_dir=None):
+        if registration_cache_mb < 0:
+            raise ValueError("registration_cache_mb must be nonnegative")
         self.reader = reader
         self.channel = channel
-        self._cache = {}
+        self._limit = int(registration_cache_mb * 1024**2)
+        self._directory = registration_cache_dir
+        self._init_cache()
+
+    def _init_cache(self):
+        self._cache = OrderedDict()
+        self._cache_bytes = 0
+        self._lock = threading.Lock()
+        self._spill = None
+        self._offsets = {}
+
+    def clear_cache(self):
+        with self._lock:
+            self._cache.clear()
+            self._cache_bytes = 0
+            self._offsets.clear()
+            if self._spill is not None:
+                self._spill.close()
+                self._spill = None
 
     def __getstate__(self):
-        # Keep the tile cache out of the pickle; the live cache is untouched.
         state = self.__dict__.copy()
+        for name in ("_cache", "_cache_bytes", "_lock", "_spill", "_offsets", "_directory"):
+            state.pop(name, None)
+        # Older ASHLAR versions expect this key when reading a saved alignment.
         state["_cache"] = {}
         return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._limit = state.get("_limit", DEFAULT_REGISTRATION_CACHE_MB * 1024**2)
+        self._directory = None
+        self._init_cache()
 
     @property
     def metadata(self):
         return self.reader.metadata
 
+    def _spill_once(self, series, img):
+        if self._directory is None or series in self._offsets:
+            return
+        if self._spill is None:
+            pathlib.Path(self._directory).mkdir(parents=True, exist_ok=True)
+            self._spill = tempfile.TemporaryFile(dir=self._directory)
+        offset = self._spill.seek(0, os.SEEK_END)
+        self._spill.write(np.ascontiguousarray(img))
+        self._offsets[series] = offset, img.shape, img.dtype
+
     def read(self, series, c):
-        if c == self.channel and series in self._cache:
-            img = self._cache[series]
-        else:
+        if c != self.channel or (self._limit == 0 and self._directory is None):
+            return self.reader.read(series, c)
+        with self._lock:
+            if series in self._cache:
+                self._cache.move_to_end(series)
+                return self._cache[series]
+            img = None
+            if series in self._offsets:
+                offset, shape, dtype = self._offsets[series]
+                img = np.empty(shape, dtype)
+                self._spill.seek(offset)
+                if self._spill.readinto(img) != img.nbytes:
+                    raise IOError("Incomplete registration cache read")
+
+        # Keep decoding outside the lock so different fields can be read
+        # concurrently by LayerAligner. Recheck before accounting a racing hit.
+        if img is None:
             img = self.reader.read(series, c)
-        if c == self.channel and series not in self._cache:
-            self._cache[series] = img
+        with self._lock:
+            if series in self._cache:
+                self._cache.move_to_end(series)
+                return self._cache[series]
+            if img.nbytes > self._limit or not img.nbytes:
+                self._spill_once(series, img)
+                return img
+            while self._cache_bytes + img.nbytes > self._limit:
+                old, evicted = self._cache.popitem(last=False)
+                self._cache_bytes -= evicted.nbytes
+                self._spill_once(old, evicted)
+            # Do not retain a large array through a small crop/view.
+            self._cache[series] = img if img.flags.owndata else img.copy()
+            self._cache_bytes += img.nbytes
         return img
+
+
+def _graph_center(graph):
+    """Exact, unweighted center with the original graph-order tie break."""
+    centers = set(nx.center(graph, usebounds=True))
+    return next(node for node in graph if node in centers)
 
 
 # TileStatistics = collections.namedtuple(
@@ -611,11 +691,8 @@ def neighbors_graph(aligner):
     # FIXME: This should properly test for overlap, possibly via
     # intersection of bounding rectangles.
     if not hasattr(aligner, '_neighbors_graph'):
-        pdist = scipy.spatial.distance.pdist(aligner.metadata.positions,
-                                             metric='cityblock')
-        sp = scipy.spatial.distance.squareform(pdist)
         max_distance = aligner.metadata.size.max() + 1
-        edges = zip(*np.nonzero((sp > 0) & (sp < max_distance)))
+        edges = neighbor_edges(aligner.metadata.positions, max_distance)
         graph = nx.from_edgelist(edges)
         graph.add_nodes_from(range(aligner.metadata.num_images))
         aligner._neighbors_graph = graph
@@ -626,10 +703,13 @@ class EdgeAligner(object):
 
     def __init__(
         self, reader, channel=0, max_shift=15, alpha=0.01, max_error=None,
-        randomize=False, filter_sigma=0.0, do_make_thumbnail=True, verbose=False
+        randomize=False, filter_sigma=0.0, do_make_thumbnail=True, verbose=False,
+        registration_cache_mb=DEFAULT_REGISTRATION_CACHE_MB, registration_cache_dir=None,
     ):
         self.channel = channel
-        self.reader = CachingReader(reader, self.channel)
+        self.reader = CachingReader(
+            reader, self.channel, registration_cache_mb, registration_cache_dir
+        )
         self.verbose = verbose
         # Unit is micrometers.
         self.max_shift = max_shift
@@ -645,13 +725,19 @@ class EdgeAligner(object):
     neighbors_graph = neighbors_graph
 
     def run(self):
-        self.make_thumbnail()
-        self.check_overlaps()
-        self.compute_threshold()
-        self.register_all()
-        self.build_spanning_tree()
-        self.calculate_positions()
-        self.fit_model()
+        try:
+            self.make_thumbnail()
+            self.check_overlaps()
+            self.compute_threshold()
+            self.register_all()
+            self.build_spanning_tree()
+            self.calculate_positions()
+            self.fit_model()
+        except BaseException:
+            # A retained traceback can otherwise keep the scratch file open.
+            if isinstance(self.reader, CachingReader):
+                self.reader.clear_cache()
+            raise
 
     def make_thumbnail(self):
         if not self.do_make_thumbnail:
@@ -758,12 +844,32 @@ class EdgeAligner(object):
         self.max_error = np.percentile(errors, self.alpha * 100)
 
     def register_all(self):
-        n = self.neighbors_graph.size()
-        for i, (t1, t2) in enumerate(self.neighbors_graph.edges, 1):
+        edges = list(self.neighbors_graph.edges)
+        n = len(edges)
+        order = range(n)
+        # With a limited cache and non-raster acquisition order, visit nearby
+        # fields together. Restore insertion order for error arrays, graph
+        # construction and equal-cost path selection.
+        reorder = (
+            n and not self._cache and isinstance(self.reader, CachingReader)
+            and np.prod(self.metadata.size) * np.dtype(self.metadata.pixel_dtype).itemsize
+            * self.metadata.num_images > self.reader._limit
+        )
+        if reorder:
+            positions = self.metadata.positions
+            anchors = np.minimum(positions[[a for a, b in edges]],
+                                 positions[[b for a, b in edges]])
+            rows = np.rint((anchors[:, 0] - anchors[:, 0].min()) / self.metadata.size[0])
+            order = np.lexsort((anchors[:, 1], rows))
+        for i, index in enumerate(order, 1):
+            t1, t2 = edges[index]
             if self.verbose:
                 sys.stdout.write('\r    aligning edge %d/%d' % (i, n))
                 sys.stdout.flush()
             self.register_pair(t1, t2)
+        if reorder:
+            keys = (tuple(sorted(edge)) for edge in edges)
+            self._cache = {key: self._cache[key] for key in keys}
         if self.verbose:
             print(flush=True)
         self.all_errors = np.array([x[1] for x in self._cache.values()])
@@ -777,7 +883,8 @@ class EdgeAligner(object):
         g = nx.Graph()
         g.add_nodes_from(self.neighbors_graph)
         g.add_weighted_edges_from(
-            (t1, t2, error)
+            # Old pickles may contain tiny negative roundoff errors.
+            (t1, t2, max(0, error))
             for (t1, t2), (_, error) in self._cache.items()
             if np.isfinite(error)
         )
@@ -785,7 +892,7 @@ class EdgeAligner(object):
         spanning_tree.add_nodes_from(g)
         for c in nx.connected_components(g):
             cc = g.subgraph(c)
-            center = nx.center(cc)[0]
+            center = _graph_center(cc)
             paths = nx.single_source_dijkstra_path(cc, center).values()
             for path in paths:
                 nx.add_path(spanning_tree, path)
@@ -795,7 +902,7 @@ class EdgeAligner(object):
         shifts = {}
         for c in nx.connected_components(self.spanning_tree):
             cc = self.spanning_tree.subgraph(c)
-            center = nx.center(cc)[0]
+            center = _graph_center(cc)
             shifts[center] = np.array([0, 0])
             for edge in nx.traversal.bfs_edges(cc, center):
                 source, dest = edge
@@ -1049,9 +1156,9 @@ class LayerAligner(object):
         )
         self.corrected_nominal_positions = self.metadata.positions + self.cycle_offset
         reference_positions = self.reference_aligner.metadata.positions
-        dist = scipy.spatial.distance.cdist(reference_positions,
-                                            self.corrected_nominal_positions)
-        self.reference_idx = np.argmin(dist, 0)
+        self.reference_idx = nearest_indices(
+            reference_positions, self.corrected_nominal_positions
+        )
         self.reference_positions = reference_positions[self.reference_idx]
         self.reference_aligner_positions = self.reference_aligner.positions[self.reference_idx]
 
@@ -1687,7 +1794,7 @@ class PyramidWriter:
             if self.do_mask_tissue:
                 mosaic.make_tissue_mask(qc_dir=pathlib.Path(self.path).parent)
             if isinstance(mosaic.aligner.reader, CachingReader):
-                mosaic.aligner.reader._cache = {}
+                mosaic.aligner.reader.clear_cache()
                 mosaic.aligner.reader.channel = -1
             self._zarr_arrays[mi] = {}
             # Build the shared, geometry-only blend weights once per mosaic so the
