@@ -122,7 +122,20 @@ def main(argv=sys.argv):
     parser.add_argument(
         '--version', action='version', version=f"ashlar {VERSION}"
     )
+    parser.add_argument(
+        "--registration-cache-mb",
+        type=int,
+        default=reg.DEFAULT_REGISTRATION_CACHE_MB,
+        help="MiB for decoded reference-channel tiles. Use 0 to disable RAM caching.",
+    )
+    parser.add_argument(
+        "--registration-cache-dir",
+        type=pathlib.Path,
+        help="Optional local SSD directory for evicted registration tiles.",
+    )
     args = parser.parse_args(argv[1:])
+    if args.registration_cache_mb < 0:
+        parser.error("--registration-cache-mb must be nonnegative")
 
     configure_terminal()
     configure_warning_format()
@@ -202,7 +215,10 @@ def main(argv=sys.argv):
         if len(dfp_paths) == 1:
             dfp_paths = dfp_paths * len(filepaths)
 
-    aligner_args = {}
+    aligner_args = {
+        "registration_cache_mb": args.registration_cache_mb,
+        "registration_cache_dir": args.registration_cache_dir,
+    }
     aligner_args['channel'] = args.align_channel
     aligner_args['verbose'] = not args.quiet
     aligner_args['max_shift'] = args.maximum_shift
@@ -261,7 +277,9 @@ def process_single(
     reader = build_reader(filepaths[0], barrel_correction, plate_well=plate_well)
     process_axis_flip(reader, flip_x, flip_y)
     ea_args = aligner_args.copy()
-    for arg in ("alpha", "max_error"):
+    # Keep the edge-only parameters for subsequent wells.
+    aligner_args = aligner_args.copy()
+    for arg in ("alpha", "max_error", "registration_cache_mb", "registration_cache_dir"):
         aligner_args.pop(arg, None)
     if len(filepaths) == 1:
         ea_args['do_make_thumbnail'] = False
@@ -291,6 +309,7 @@ def process_single(
         mosaics.append(reg.Mosaic(layer_aligner, mshape, **mosaic_args_final))
 
     # Disable reader caching to save memory during mosaicing and writing.
+    edge_aligner.reader.clear_cache()
     edge_aligner.reader = edge_aligner.reader.reader
 
     if not quiet:

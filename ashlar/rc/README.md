@@ -235,3 +235,41 @@ conda activate rcashlar
             Default: None
     ```
 
+## Registration memory and local scratch
+
+By default, `rcashlar-orion` holds up to 2 GiB (2048 MiB) of decoded
+reference-channel tiles in memory. The least recently used tiles are evicted
+first. This limit applies to the tile cache for each reference alignment.
+Allow additional RAM for the JVM, active workers, scratch arrays and assembly.
+
+```bash
+rcashlar-orion cycle1.pysed.ome.tif cycle2.pysed.ome.tif \
+    --output slide.ome.tif --registration-cache-mb 2048
+```
+
+For large slides on network storage, try a writable directory on a local SSD.
+ASHLAR then saves evicted tiles in a temporary file to avoid decoding them
+again. Without this option, evicted tiles are reread from the source on demand.
+
+```bash
+rcashlar-orion cycle1.pysed.ome.tif cycle2.pysed.ome.tif \
+    --output slide.ome.tif --registration-cache-mb 512 \
+    --registration-cache-dir /mnt/local-ssd/ashlar
+```
+
+- Set `--registration-cache-mb 0` to disable RAM caching. With a scratch
+  directory this gives a disk-only cache. Without one it disables both tiers.
+- Budget scratch space for up to one decoded reference channel per job.
+  For example, 1,000 fields of 2048 × 2048 uint16 pixels need up to 7.81 GiB.
+  ASHLAR releases the cache before mosaic assembly. Alignment pickles exclude
+  cached pixels and the scratch path.
+- The `ashlar` CLI supports the same flags. Python callers can pass
+  `registration_cache_mb` and `registration_cache_dir` to `run_orion`,
+  `stitch` and `EdgeAligner`.
+
+For a local benchmark, compare 512 and 2048 MiB with and without SSD scratch
+on the same slide. Use `--only-qc` to time registration and QC separately
+from assembly. Keep the thread count fixed, use separate output directories
+and compare elapsed time, peak RSS and tile positions over three runs.
+See [the synthetic benchmark](../../benchmarks/registration.py) for a
+reproducible comparison of graph processing and reference registration.

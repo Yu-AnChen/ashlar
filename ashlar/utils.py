@@ -276,6 +276,14 @@ def _shift_nearest(img, shift):
     return out
 
 
+def _correlation_error(correlation, total_amplitude):
+    if correlation > 0 and total_amplitude > 0:
+        # Float32 rounding can put normalized correlation slightly above
+        # one on a perfect match. Dijkstra requires nonnegative edge costs.
+        return -np.log(min(correlation / total_amplitude, 1.0))
+    return np.inf
+
+
 def register(img1, img2, sigma, upsample=10):
     img1w = window(whiten(img1, sigma))
     img2w = window(whiten(img2, sigma))
@@ -302,11 +310,7 @@ def register(img1, img2, sigma, upsample=10):
     shift = shifts[idx]
     correlation = correlations[idx]
     total_amplitude = np.linalg.norm(img1w) * np.linalg.norm(img2w)
-    if correlation > 0 and total_amplitude > 0:
-        error = -np.log(correlation / total_amplitude)
-    else:
-        error = np.inf
-    return shift, error
+    return shift, _correlation_error(correlation, total_amplitude)
 
 
 def nccw(img1, img2, sigma):
@@ -314,11 +318,7 @@ def nccw(img1, img2, sigma):
     img2w = whiten(img2, sigma)
     correlation = np.abs(np.sum(img1w * img2w))
     total_amplitude = np.linalg.norm(img1w) * np.linalg.norm(img2w)
-    if correlation > 0 and total_amplitude > 0:
-        error = -np.log(correlation / total_amplitude)
-    else:
-        error = np.inf
-    return error
+    return _correlation_error(correlation, total_amplitude)
 
 
 def crop(img, offset, shape):

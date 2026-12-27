@@ -39,6 +39,8 @@ def run_orion(
     flip_mosaic_x: bool = False,
     flip_mosaic_y: bool = False,
     temp_dir: str | pathlib.Path | None = None,
+    registration_cache_mb: int = reg.DEFAULT_REGISTRATION_CACHE_MB,
+    registration_cache_dir: str | pathlib.Path | None = None,
 ):
 
     start = int(time.perf_counter())
@@ -65,6 +67,8 @@ def run_orion(
         alpha=alpha,
         max_error=max_error,
         filter_sigma=filter_sigma,
+        registration_cache_mb=registration_cache_mb,
+        registration_cache_dir=registration_cache_dir,
         qc_dir=qc_dir,
         flip_x=flip_x,
         flip_y=flip_y,
@@ -73,33 +77,38 @@ def run_orion(
 
     aligners = [c1e]
 
-    for mm in movings:
-        raw = mm.absolute()
+    try:
+        for mm in movings:
+            raw = mm.absolute()
 
-        pickle_path = qc_dir / f"{raw.stem}.ashlar.pkl"
+            pickle_path = qc_dir / f"{raw.stem}.ashlar.pkl"
 
-        c2r = run._build_reader(str(raw))
-        run._apply_position_flip(c2r, raw.name, flip_x=flip_x, flip_y=flip_y)
-        c21l = align_cycles.process_rotated_reader(
-            c2r, c1e, channel=channel, max_shift=max_shift, filter_sigma=filter_sigma
-        )
+            c2r = run._build_reader(str(raw))
+            run._apply_position_flip(c2r, raw.name, flip_x=flip_x, flip_y=flip_y)
+            c21l = align_cycles.process_rotated_reader(
+                c2r, c1e, channel=channel, max_shift=max_shift, filter_sigma=filter_sigma
+            )
 
-        reg.plot_layer_quality(
-            c21l,
-            img=utils.visualize_image(c21l.reader.thumbnail),
-            im_kwargs=dict(interpolation="nearest"),
-        )
-        fig = plt.gcf()
-        fig.suptitle(raw.name)
-        fig.set_size_inches(fig.get_size_inches() * 2)
-        fig.tight_layout()
-        fig.savefig(qc_dir / f"{raw.stem}.ashlarqc.pdf", bbox_inches="tight")
-        plt.close("all")
+            reg.plot_layer_quality(
+                c21l,
+                img=utils.visualize_image(c21l.reader.thumbnail),
+                im_kwargs=dict(interpolation="nearest"),
+            )
+            fig = plt.gcf()
+            fig.suptitle(raw.name)
+            fig.set_size_inches(fig.get_size_inches() * 2)
+            fig.tight_layout()
+            fig.savefig(qc_dir / f"{raw.stem}.ashlarqc.pdf", bbox_inches="tight")
+            plt.close("all")
 
-        with open(pickle_path, "wb") as f:
-            pickle.dump(c21l, f)
+            with open(pickle_path, "wb") as f:
+                pickle.dump(c21l, f)
 
-        aligners.append(c21l)
+            aligners.append(c21l)
+    finally:
+        # Raw registration pixels must never bypass illumination correction.
+        c1e.reader.clear_cache()
+        c1e.reader.channel = -1  # Don't refill the cache during tissue masking.
 
     if only_qc:
         print("\n--only-qc set; skipping mosaic generation.", flush=True)
@@ -255,6 +264,17 @@ def main(argv=sys.argv):
         help="Alpha parameter.",
     )
     parser.add_argument(
+        "--registration-cache-mb",
+        type=int,
+        default=reg.DEFAULT_REGISTRATION_CACHE_MB,
+        help="MiB for decoded reference-channel tiles. Use 0 to disable RAM caching.",
+    )
+    parser.add_argument(
+        "--registration-cache-dir",
+        type=pathlib.Path,
+        help="Optional local SSD directory for evicted registration tiles.",
+    )
+    parser.add_argument(
         "--maximum-error",
         dest="max_error",
         type=float,
@@ -345,6 +365,8 @@ def main(argv=sys.argv):
 
     args = parser.parse_args(argv[1:])
 
+    if args.registration_cache_mb < 0:
+        parser.error("--registration-cache-mb must be nonnegative")
     unsupported = []
     if args.filename_format is not None:
         unsupported.append("-f/--filename-format (plain-TIFF series output)")
@@ -378,6 +400,8 @@ def main(argv=sys.argv):
         output_channels=args.output_channels,
         alpha=args.alpha,
         max_error=args.max_error,
+        registration_cache_mb=args.registration_cache_mb,
+        registration_cache_dir=args.registration_cache_dir,
         n_jobs=args.n_jobs,
         no_mask_background=args.no_mask_background,
         ffp_paths=args.ffp,

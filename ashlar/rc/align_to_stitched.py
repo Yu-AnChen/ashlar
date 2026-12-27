@@ -41,10 +41,10 @@ Usage::
 
 import networkx as nx
 import numpy as np
-import scipy.spatial.distance
 import sklearn.linear_model
 
 from .. import reg, thumbnail
+from ..spatial import nearest_indices
 from . import align_cycles
 
 __all__ = [
@@ -332,10 +332,10 @@ class StitchedLayerAligner(reg.LayerAligner):
         """
         trusted_ids = list(self.component_offsets)
         trusted_members = np.nonzero(np.isin(labels, trusted_ids))[0]
-        dist = scipy.spatial.distance.cdist(
-            self.metadata.positions[loose], self.metadata.positions[trusted_members]
+        nearest = nearest_indices(
+            self.metadata.positions[trusted_members], self.metadata.positions[loose]
         )
-        nearest_cid = labels[trusted_members[np.argmin(dist, axis=1)]]
+        nearest_cid = labels[trusted_members[nearest]]
         for tile, cid in zip(loose, nearest_cid):
             m = predictions[tile] + self.component_offsets[int(cid)]
             model[tile] = m

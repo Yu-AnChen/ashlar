@@ -92,6 +92,8 @@ def stitch(
     flip_x: bool = False,
     flip_y: bool = False,
     is_cli: bool = True,
+    registration_cache_mb: int = reg.DEFAULT_REGISTRATION_CACHE_MB,
+    registration_cache_dir: str | pathlib.Path | None = None,
 ):
     path = pathlib.Path(path).absolute()
     raws = sorted(path.glob(f"*{raw_endwith}"))
@@ -113,6 +115,8 @@ def stitch(
         max_shift=max_shift,
         alpha=alpha,
         max_error=max_error,
+        registration_cache_mb=registration_cache_mb,
+        registration_cache_dir=registration_cache_dir,
         filter_sigma=filter_sigma,
     )
     c1e.run()
@@ -141,6 +145,7 @@ def stitch(
         pickle.dump(c1e, f)
 
     if is_cli:
+        c1e.reader.clear_cache()
         return 0
     return c1e
 
